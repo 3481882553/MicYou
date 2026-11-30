@@ -31,6 +31,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings as AndroidSettings
+import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -83,8 +84,8 @@ object FloatingMuteOverlay {
     /** How long a tapped sliver stays out before it retracts again. */
     private const val PEEK_HOLD_MS = 5000L
 
-    /** Let the configuration settle before re-reading display metrics. */
-    private const val DISPLAY_CHANGE_SETTLE_MS = 120L
+    /** Re-check the real display size a few times while the rotation settles. */
+    private val DISPLAY_CHANGE_CHECK_DELAYS = longArrayOf(0L, 120L, 400L, 900L)
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -173,12 +174,12 @@ object FloatingMuteOverlay {
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
         val size = dp(context, BUTTON_SIZE_DP)
         val margin = dp(context, EDGE_MARGIN_DP)
-        val metrics = context.resources.displayMetrics
-        val maxX = (metrics.widthPixels - size - margin).coerceAtLeast(margin)
-        val maxY = (metrics.heightPixels - size).coerceAtLeast(0)
+        val (screenWidth, screenHeight) = displaySize(wm, context)
+        val maxX = (screenWidth - size - margin).coerceAtLeast(margin)
+        val maxY = (screenHeight - size).coerceAtLeast(0)
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val savedX = prefs.getInt(KEY_X, maxX)
-        val savedY = prefs.getInt(KEY_Y, metrics.heightPixels / 2 - size / 2)
+        val savedY = prefs.getInt(KEY_Y, screenHeight / 2 - size / 2)
         val x = savedX.coerceIn(margin, maxX)
         val y = savedY.coerceIn(0, maxY)
 
@@ -246,13 +247,13 @@ object FloatingMuteOverlay {
         val dockThreshold = dp(context, EDGE_DOCK_THRESHOLD_DP)
         dockSide = when {
             x <= dockThreshold -> -1
-            x >= (metrics.widthPixels - size - dockThreshold).coerceAtLeast(dockThreshold) -> 1
+            x >= (screenWidth - size - dockThreshold).coerceAtLeast(dockThreshold) -> 1
             else -> 0
         }
         tucked = false
         peekHold = false
-        lastWidthPx = metrics.widthPixels
-        lastHeightPx = metrics.heightPixels
+        lastWidthPx = screenWidth
+        lastHeightPx = screenHeight
         Logger.i("FloatingMuteOverlay", "Overlay shown at x=$x y=$y")
         observeSession()
         registerDisplayListener(context)
@@ -267,6 +268,38 @@ object FloatingMuteOverlay {
         } else {
             WindowManager.LayoutParams.TYPE_PHONE
         }
+
+    /**
+     * Real display size in the current rotation. When the app is in the
+     * background, [Context.resources] can keep the old orientation for a
+     * while, so the display service is the source of truth here.
+     */
+    @Suppress("DEPRECATION")
+    private fun displaySize(wm: WindowManager?, context: Context): Pair<Int, Int> {
+        if (wm != null) {
+            try {
+                val metrics = DisplayMetrics()
+                wm.defaultDisplay.getRealMetrics(metrics)
+                if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+                    return metrics.widthPixels to metrics.heightPixels
+                }
+            } catch (_: Exception) {
+                // Fall through to the window metrics / resource metrics.
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    val bounds = wm.currentWindowMetrics.bounds
+                    if (bounds.width() > 0 && bounds.height() > 0) {
+                        return bounds.width() to bounds.height()
+                    }
+                } catch (_: Exception) {
+                    // Fall through to the resource metrics.
+                }
+            }
+        }
+        val metrics = context.resources.displayMetrics
+        return metrics.widthPixels to metrics.heightPixels
+    }
 
     /**
      * Keeps the icon in sync with the desktop-side mute command and removes the
@@ -306,7 +339,9 @@ object FloatingMuteOverlay {
             override fun onDisplayRemoved(displayId: Int) = Unit
             override fun onDisplayChanged(displayId: Int) {
                 mainHandler.removeCallbacks(remapRunnable)
-                mainHandler.postDelayed(remapRunnable, DISPLAY_CHANGE_SETTLE_MS)
+                DISPLAY_CHANGE_CHECK_DELAYS.forEach { delay ->
+                    mainHandler.postDelayed(remapRunnable, delay)
+                }
             }
         }
         dm.registerDisplayListener(listener, mainHandler)
@@ -334,9 +369,7 @@ object FloatingMuteOverlay {
     private fun remapForDisplayChange() {
         val view = anchorView ?: return
         val params = layoutParams ?: return
-        val metrics = view.context.resources.displayMetrics
-        val newWidth = metrics.widthPixels
-        val newHeight = metrics.heightPixels
+        val (newWidth, newHeight) = displaySize(windowManager, view.context)
         if (newWidth == lastWidthPx && newHeight == lastHeightPx) return
         val oldWidth = lastWidthPx.takeIf { it > 0 } ?: newWidth
         val oldHeight = lastHeightPx.takeIf { it > 0 } ?: newHeight
@@ -386,14 +419,14 @@ object FloatingMuteOverlay {
         val view = anchorView ?: return
         val params = layoutParams ?: return
         cancelSlide()
-        val metrics = view.context.resources.displayMetrics
+        val (screenWidth, screenHeight) = displaySize(windowManager, view.context)
         val size = view.width.takeIf { it > 0 } ?: dp(view.context, BUTTON_SIZE_DP)
         val sliver = dp(view.context, COLLAPSED_SLIVER_DP)
         // While dragging the window may stay partly off screen, so it can be
         // pulled out of its resting spot at the edge.
         params.x = (params.x + dx.roundToInt())
-            .coerceIn(-(size - sliver), (metrics.widthPixels - sliver).coerceAtLeast(0))
-        params.y = (params.y + dy.roundToInt()).coerceIn(0, (metrics.heightPixels - size).coerceAtLeast(0))
+            .coerceIn(-(size - sliver), (screenWidth - sliver).coerceAtLeast(0))
+        params.y = (params.y + dy.roundToInt()).coerceIn(0, (screenHeight - size).coerceAtLeast(0))
         expandedX = params.x
         dockSide = 0
         tucked = false
@@ -411,11 +444,11 @@ object FloatingMuteOverlay {
     private fun settleAfterDrag() {
         val view = anchorView ?: return
         val params = layoutParams ?: return
-        val metrics = view.context.resources.displayMetrics
+        val (screenWidth, _) = displaySize(windowManager, view.context)
         val size = view.width.takeIf { it > 0 } ?: dp(view.context, BUTTON_SIZE_DP)
         val margin = dp(view.context, EDGE_MARGIN_DP)
         val threshold = dp(view.context, EDGE_DOCK_THRESHOLD_DP)
-        val maxX = (metrics.widthPixels - size).coerceAtLeast(0)
+        val maxX = (screenWidth - size).coerceAtLeast(0)
         val dockThresholdRight = (maxX - threshold).coerceAtLeast(threshold)
         dockSide = when {
             params.x <= threshold -> -1
@@ -441,7 +474,7 @@ object FloatingMuteOverlay {
         expandedX = if (dockSide < 0) {
             margin
         } else {
-            (metrics.widthPixels - size - margin).coerceAtLeast(margin)
+            (screenWidth - size - margin).coerceAtLeast(margin)
         }
         params.x = expandedX
         tucked = false
@@ -477,13 +510,13 @@ object FloatingMuteOverlay {
             scheduleTuck(400L)
             return
         }
-        val metrics = view.context.resources.displayMetrics
+        val (screenWidth, _) = displaySize(windowManager, view.context)
         val size = view.width.takeIf { it > 0 } ?: dp(view.context, BUTTON_SIZE_DP)
         val sliver = dp(view.context, COLLAPSED_SLIVER_DP)
         val targetX = if (dockSide < 0) {
             -(size - sliver)
         } else {
-            (metrics.widthPixels - sliver).coerceAtLeast(0)
+            (screenWidth - sliver).coerceAtLeast(0)
         }
         tucked = true
         Logger.d("FloatingMuteOverlay", "tuck: side=$dockSide x=${params.x} -> $targetX")
